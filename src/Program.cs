@@ -20,7 +20,9 @@ public class MainForm : Form
     readonly Panel video = new() { Dock = DockStyle.Fill, BackColor = Color.Black }, side = new() { Dock = DockStyle.Right };
     readonly Panel bar = new() { Dock = DockStyle.Top }, sayBox = new() { Dock = DockStyle.Bottom };
     readonly ChatView view = new() { Dock = DockStyle.Fill }; readonly TextBox say = new() { MaxLength = 500, PlaceholderText = "Send a message", BorderStyle = BorderStyle.FixedSingle };
-    readonly SeekBar seek = new() { Dock = DockStyle.Bottom, Visible = false }; string vod; string vodBy; DateTime marked; readonly System.Windows.Forms.Timer beat = new() { Interval = 1000 };
+    readonly SeekBar seek = new() { Dock = DockStyle.Bottom, Visible = false }; string vod; string vodBy; string liveOf; // the live channel, while its own recording is shown because of rewinding
+    (string Id, DateTime Start)? rec; string recOf; bool? recKnown; DateTime recAsked;
+    DateTime marked; readonly System.Windows.Forms.Timer beat = new() { Interval = 1000 };
     readonly Btn channel; Picker picker; DateTime pickerClosed;
     readonly Label status = new() { Dock = DockStyle.Bottom, ForeColor = Color.Gainsboro, BackColor = Look.Bar, TextAlign = ContentAlignment.MiddleCenter, Visible = false };
     readonly Btn quality, chatBtn, login, mute, pin; readonly Slider volume = new();
@@ -50,17 +52,19 @@ public class MainForm : Form
         side.Controls.Add(view); side.Controls.Add(sayBox); Controls.Add(video); Controls.Add(seek); Controls.Add(status); Controls.Add(side); Controls.Add(bar); Look.Title(this);
         player = new Player(video.Handle, s) { Muted = args.Contains("--muted") };
         player.Status += t => Ui(() => { status.Text = t ?? ""; status.Visible = t != null; });
-        player.VideoSize += (w, h) => Ui(() => { Text = vod != null ? VodTitle : $"{current} ({w}x{h}) - TwitchLite"; Hook(); settle.Start(); });
-        seek.Height = L(44); seek.PlayPause += async () => await player.PauseVod(); seek.Jump += async t => await player.Jump(t); seek.Moved = () => { if (full) { ShowCursor(); idle.Start(); } };
-        player.VodFound += v => Ui(() => { if (vod != v.Id) return; vodBy = Channel(v.Author); channel.Text = v.Author == "" ? "Video" : v.Author; Text = VodTitle = (v.Author + ": " + v.Title).Trim(' ', ':') + " - TwitchLite"; });
+        player.VideoSize += (w, h) => Ui(() => { if (vod == null) FindRecording(); Text = vod != null ? VodTitle : $"{current} ({w}x{h}) - TwitchLite"; Hook(); settle.Start(); });
+        seek.Height = L(44); seek.PlayPause += async () => await player.PauseVod(); seek.Jump += async t => await player.Jump(t); seek.Back += GoBack; seek.Moved = () => { if (full || Over) { ShowCursor(); idle.Start(); } };
+        player.VodFound += v => Ui(() => { if (vod != v.Id) return; if (liveOf == null) vodBy = Channel(v.Author); channel.Text = v.Author == "" ? "Video" : v.Author; Text = VodTitle = (v.Author + ": " + v.Title).Trim(' ', ':') + " - TwitchLite"; });
         player.VodGone += id => Ui(() => { if (s.LastVod == id) { s.LastVod = ""; s.Save(); } }); // don't try it again at every start
-        player.Progress += (p, l, paused) => Ui(() => { if (vod == null) return; seek.Set(p, l, paused); replay?.At(p, paused); if (paused || DateTime.UtcNow - marked > TimeSpan.FromMinutes(1)) Mark(); });
-        beat.Tick += async (_, _) => { if (WindowState != FormWindowState.Minimized || DateTime.UtcNow.Second % 10 == 0) await player.Poll(); };
+        player.Progress += (p, l, paused) => Ui(() => { if (vod == null) return; if (liveOf != null) ShowBehind(p, paused); else seek.Set(p, l, paused); replay?.At(p, paused); if (paused || DateTime.UtcNow - marked > TimeSpan.FromMinutes(1)) Mark(); });
+        player.Live += (behind, back, paused, isBehind) => Ui(() => { if (vod == null && player.IsLive) seek.SetLive(behind, back, paused, isBehind, recKnown == null ? null : rec is { } r ? Elapsed(r.Start) : 0); });
+        player.Before += b => Ui(() => { if (vod == null && rec is { } r) WatchVod(r.Id, Math.Max(0, Elapsed(r.Start) - b), false, current); });
+        beat.Tick += async (_, _) => { if (vod == null && !seek.Visible && !player.Behind) { beat.Stop(); return; } if (WindowState != FormWindowState.Minimized || DateTime.UtcNow.Second % 10 == 0) await player.Poll(); };
         say.KeyDown += async (_, e) => { if (e.KeyCode != Keys.Enter) return; e.SuppressKeyPress = true; await SayIt(); };
-        settle.Tick += (_, _) => { settle.Stop(); Hook(); }; video.SizeChanged += (_, _) => { settle.Stop(); settle.Start(); };
+        settle.Tick += (_, _) => { settle.Stop(); Hook(); }; video.SizeChanged += (_, _) => { settle.Stop(); settle.Start(); if (Over && seek.Visible) PlaceSeek(); };
         video.DoubleClick += (_, _) => Fullscreen(!full); video.Click += (_, _) => ActiveControl = null;
-        idle.Tick += (_, _) => { idle.Stop(); if (full && seek.Visible) { if (seek.Bounds.Contains(PointToClient(Cursor.Position))) { idle.Start(); return; } seek.Visible = false; } if (full && !cursorHidden) { Cursor.Hide(); cursorHidden = true; } };
-        video.MouseMove += (_, e) => { if (e.Location == lastMouse) return; lastMouse = e.Location; ShowCursor(); if (full) idle.Start(); }; video.MouseLeave += (_, _) => ShowCursor();
+        idle.Tick += (_, _) => { idle.Stop(); if ((full || Over) && seek.Visible) { if (seek.Bounds.Contains(PointToClient(Cursor.Position))) { idle.Start(); return; } seek.Visible = false; } if (full && !cursorHidden) { Cursor.Hide(); cursorHidden = true; } };
+        video.MouseMove += (_, e) => { if (e.Location == lastMouse) return; lastMouse = e.Location; ShowCursor(); if (full) idle.Start(); }; video.MouseLeave += (_, _) => { ShowCursor(); if (Over && seek.Visible) idle.Start(); };
         view.Use(s.ChatFont, s.ChatSize); view.FontPicked += () => { s.ChatFont = view.Face; s.ChatSize = view.Points; s.Save(); };
         Labels();
         Shown += async (_, _) =>
@@ -74,7 +78,30 @@ public class MainForm : Form
     string VodTitle = "";
     void CountMinute() { if (!player.Showing || current == "") return; s.Watched(vod != null ? vodBy : current, 1); s.Save(); }
     void Mark() { if (vod == null || player.Where is not { } w || w.Id != vod || w.Len <= 0) return; /* still loading: the place saved before stays */ marked = DateTime.UtcNow; var old = s.SeenAt(vod); s.Mark(w.Id, w.Pos, w.Len); if (s.SeenAt(vod) != old) s.Save(); }
-    void ShowCursor() { idle.Stop(); if (full && vod != null && !seek.Visible) { PlaceSeek(); seek.Visible = true; } if (cursorHidden) { Cursor.Show(); cursorHidden = false; } }
+    void ShowCursor() { idle.Stop(); if (full && !Over && !seek.Visible) { PlaceSeek(); seek.Visible = true; } if (liveOf != null || vod == null && player?.IsLive == true) { LiveBar(); } if (cursorHidden) { Cursor.Show(); cursorHidden = false; } }
+    // The bar for a live stream lies over the picture while the mouse moves there or a key is used. Nothing is asked or drawn for it otherwise.
+    void LiveBar() { if (!seek.Visible) { PlaceSeek(); seek.Visible = true; _ = player.Poll(); } FindRecording(); beat.Start(); idle.Stop(); idle.Start(); }
+    /// The bar lies over the picture: live, or a live stream's own recording.
+    bool Over => vod == null || liveOf != null;
+    // Rewinding further than the memory reaches opens the recording Twitch makes of the stream. It runs a few seconds after live, measured on 5 streams: what is live now is at about this second of it.
+    static double Elapsed(DateTime start) => Math.Max(0, (DateTime.UtcNow - start).TotalSeconds - 5);
+    void ShowBehind(double pos, bool paused) { if (rec is { } r) { double e = Elapsed(r.Start); seek.SetLive(Math.Max(0, e - pos), 0, paused, true, e); } }
+    void GoBack(double behind)
+    {
+        if (liveOf == null) { _ = player.Back(behind); return; }
+        if (behind < 15 || rec is not { } r) Watch(liveOf); else _ = player.Jump(Math.Max(0, Elapsed(r.Start) - behind));
+    }
+    async void FindRecording()
+    {
+        if (vod != null || current == "" || recOf == current && DateTime.UtcNow - recAsked < TimeSpan.FromMinutes(rec == null ? 2 : 10)) return; // a stream can end and start again, with a new recording
+        var c = current; if (recOf != c) { rec = null; recKnown = null; player.Recorded = false; } recOf = c; recAsked = DateTime.UtcNow;
+        for (int i = 0; i < 3; i++)
+        {
+            try { var f = await Vod.OfLive(c, default); if (recOf != c || vod != null) return; rec = f; recKnown = f != null; player.Recorded = f != null; return; } catch (Exception) { }
+            await Task.Delay(1500); if (IsDisposed || recOf != c || vod != null) return;
+        }
+        recAsked = default; // no answer: ask again the next time the bar is used
+    }
     // Lets clicks fall through the video to this window, so F11, Esc and double-click always work.
     void Hook() { for (var h = FindWindowEx(video.Handle, 0, null, null); h != 0; h = FindWindowEx(video.Handle, h, null, null)) EnableWindow(h, false); }
     void Ui(Action a) { if (IsHandleCreated && !IsDisposed) try { BeginInvoke(a); } catch (InvalidOperationException) { } }
@@ -98,21 +125,21 @@ public class MainForm : Form
     {
         if (Vod.Parse(t) is { } v) { WatchVod(v.Id, v.At, again); return; }
         var c = Channel(t); if (c != null && c == current && !again) return; if (c == null) { status.Text = "Type a channel name, or paste a twitch.tv link."; status.Visible = true; return; }
-        Mark(); vod = null; beat.Stop(); seek.Visible = false; Labels();
+        Mark(); vod = liveOf = null; beat.Stop(); seek.Visible = false; seek.SetLive(0, 0, false, false); Labels();
         s.LastVod = ""; current = s.Channel = c; Text = c + " - TwitchLite"; s.Recent.Remove(c); s.Recent.Insert(0, c); if (s.Recent.Count > 12) s.Recent.RemoveRange(12, s.Recent.Count - 12); s.Save();
         channel.Text = c; player.Play(c); JoinChat(); video.Focus();
     }
-    void WatchVod(string id, double? at, bool again)
+    void WatchVod(string id, double? at, bool again, string of = null)
     {
         if (vod == id && !again) { if (at != null) _ = player.Jump(at.Value); return; }
-        Mark(); vod = s.LastVod = id; s.Save(); vodBy = null; current = "videos/" + id; Text = VodTitle = "Video - TwitchLite"; channel.Text = "Video"; marked = DateTime.UtcNow; seek.Set(0, 0, false);
-        player.PlayVod(id, at ?? s.SeenAt(id)); JoinChat(); Labels(); PlaceSeek(); seek.Visible = true; beat.Start(); video.Focus(); if (full) idle.Start();
+        Mark(); vod = id; liveOf = of; s.LastVod = of == null ? id : ""; s.Save(); vodBy = of; current = "videos/" + id; Text = VodTitle = "Video - TwitchLite"; channel.Text = of ?? "Video"; marked = DateTime.UtcNow; if (of == null) seek.Set(0, 0, false); else ShowBehind(at ?? 0, false);
+        player.PlayVod(id, at ?? s.SeenAt(id)); JoinChat(); Labels(); PlaceSeek(); seek.Visible = true; beat.Start(); video.Focus(); if (full || Over) idle.Start();
     }
-    // Below the picture normally. In full screen it lies over the picture, and only while the mouse moves.
+    // Below the picture for videos. In full screen, and always for live streams, it lies over the picture, and only while the mouse moves.
     void PlaceSeek()
     {
-        if (!full) { seek.Dock = DockStyle.Bottom; Controls.SetChildIndex(seek, Controls.GetChildIndex(video) + 1); return; }
-        seek.Dock = DockStyle.None; seek.SetBounds(0, ClientSize.Height - seek.Height, ClientSize.Width, seek.Height); seek.BringToFront();
+        if (!full && !Over) { seek.Dock = DockStyle.Bottom; Controls.SetChildIndex(seek, Controls.GetChildIndex(video) + 1); return; }
+        seek.Dock = DockStyle.None; var r = full ? ClientRectangle : video.Bounds; seek.SetBounds(r.X, r.Bottom - seek.Height, r.Width, seek.Height); seek.BringToFront();
     }
     void JoinChat()
     {
@@ -163,22 +190,28 @@ public class MainForm : Form
     protected override async void OnSizeChanged(EventArgs e)
     {
         base.OnSizeChanged(e); if (player == null) return; if (full && seek.Visible) PlaceSeek(); bool min = WindowState == FormWindowState.Minimized;
-        if (min != minimized) { minimized = min; await player.Command("set_property", "vid", min ? "no" : "auto"); if (!min) settle.Start(); } // minimized: sound only
+        if (min != minimized) { minimized = min; if (min && player.Behind) return; /* what is in memory would lose its picture */ await player.Command("set_property", "vid", min ? "no" : "auto"); if (!min) settle.Start(); } // minimized: sound only
     }
     void Fullscreen(bool on)
     {
         if (full == on) return; full = on; ShowCursor(); SuspendLayout(); bar.Visible = !on; Labels();
         if (on) { wasMax = WindowState == FormWindowState.Maximized; wasAt = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds; WindowState = FormWindowState.Normal; FormBorderStyle = FormBorderStyle.None; WindowState = FormWindowState.Maximized; }
         else { WindowState = FormWindowState.Normal; FormBorderStyle = FormBorderStyle.Sizable; Bounds = wasAt; if (wasMax) WindowState = FormWindowState.Maximized; } // Windows would otherwise make it a little smaller each time
-        PlaceSeek(); seek.Visible = vod != null; if (on && vod != null) idle.Start(); ResumeLayout();
+        PlaceSeek(); seek.Visible = !Over; if (on && vod != null) idle.Start(); ResumeLayout();
     }
     protected override bool ProcessCmdKey(ref Message m, Keys k)
     {
         if (k == Keys.F11) { Fullscreen(!full); return true; }
         if (k == Keys.Escape && full) { Fullscreen(false); return true; }
-        if (k == Keys.F5 && current != "") { Watch(current, true); return true; }
-        if (vod != null && !say.Focused)
+        if (k == Keys.F5 && current != "") { Watch(liveOf ?? current, true); return true; }
+        if ((vod != null || player.IsLive) && !say.Focused)
         {
+            if (Over)
+            {
+                if (k is Keys.Left or Keys.Right or Keys.Space or Keys.End or Keys.Home or (Keys.Control | Keys.Left) or (Keys.Control | Keys.Right)) LiveBar();
+                if (k == Keys.End) { GoBack(0); return true; } if (k == Keys.Home) { GoBack(1e7); return true; }
+                if (liveOf != null && (k is Keys.Right or (Keys.Control | Keys.Right)) && rec is { } r && player.Where is { } at && at.Pos + (k == Keys.Right ? 10 : 300) > Elapsed(r.Start) - 15) { GoBack(0); return true; }
+            }
             double by = k switch { Keys.Left => -10, Keys.Right => 10, Keys.Control | Keys.Left => -300, Keys.Control | Keys.Right => 300, _ => 0 };
             if (by != 0) { _ = player.Skip(by); return true; } if (k == Keys.Space) { _ = player.PauseVod(); return true; }
         }

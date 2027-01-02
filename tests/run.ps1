@@ -1,12 +1,13 @@
 # Builds and runs the TwitchLite tests out of sight. Uses its own folder and a made-up login, never the real one.
-# .\run.ps1             all tests      .\run.ps1 picker     one of: loginonly, picker, font, ontop, ontopstart (after ontop), ontopwindows, vodlist, replay, replayreal, vodfind, vod, vodend, vodlong, switch, sound, quickclose
-param([string[]]$Mode = @('loginonly', 'picker', 'font', 'ontop', 'ontopstart', 'ontopwindows', 'vodlist', 'replay', 'replayreal', 'vodfind', 'vod', 'vodend', 'vodlong', 'switch', 'sound', 'quickclose'))
+# .\run.ps1             all tests      .\run.ps1 picker     one of: loginonly, picker, font, ontop, ontopstart (after ontop), ontopwindows, vodlist, replay, replayreal, vodfind, vod, vodend, vodlong, switch, live, livefull, livemouse, liverec, sound, quickclose
+# -Built skips the build, and -Work uses another copy of the test folder, so groups can run side by side.
+param([string[]]$Mode = @('loginonly', 'picker', 'font', 'ontop', 'ontopstart', 'ontopwindows', 'vodlist', 'replay', 'replayreal', 'vodfind', 'vod', 'vodend', 'vodlong', 'switch', 'live', 'livefull', 'livemouse', 'liverec', 'sound', 'quickclose'), [switch]$Built, [string]$Work = (Join-Path $env:TEMP 'twitchlite-tests'))
 $ErrorActionPreference = 'Stop'
-$work = Join-Path $env:TEMP 'twitchlite-tests'; $engine = "$env:LOCALAPPDATA\TwitchLite\engine1"
+$engine = "$env:LOCALAPPDATA\TwitchLite\engine1"
 if (-not (Test-Path "$engine\mpv")) { throw "Player files not found in $engine. Start TwitchLite once first." }
 if (-not (Test-Path "$work\engine\mpv")) { robocopy $engine "$work\engine" /E /NFL /NDL /NJH /NJS /NP | Out-Null; if ($LASTEXITCODE -ge 8) { throw 'Copying the player files failed' } }
-dotnet build "$PSScriptRoot\check.csproj" -c Release -o $work -v q -nologo; if ($LASTEXITCODE) { throw 'Build failed' }
-if ($Mode -contains 'switch' -or $Mode -contains 'vod' -or $Mode -contains 'sound' -or $Mode -contains 'quickclose') {
+if (-not $Built) { dotnet build "$PSScriptRoot\check.csproj" -c Release -o $work -v q -nologo; if ($LASTEXITCODE) { throw 'Build failed' } }
+if ($Mode -contains 'switch' -or $Mode -match '^live' -or $Mode -contains 'vod' -or $Mode -contains 'sound' -or $Mode -contains 'quickclose') {
     # The switching test needs two channels that are live right now.
     $live = @(); foreach ($c in 'gaules', 'eslcs', 'lirik', 'esl_dota2', 'bobross', 'caedrel', 'monstercat') {
         if ((& "$engine\sl\bin\streamlink.exe" --no-config "twitch.tv/$c" | Out-String) -match 'Available streams') { $live += $c }; if ($live.Count -eq 2) { break } }
@@ -23,6 +24,13 @@ if ($Mode -match '^(vod(find|end|long)?|replayreal|sound)$') {
         if ($n -and $x) { break } }
     if (-not $n -or -not $x) { throw 'Found no suitable videos. Add channels to the list in run.ps1.' }
     $env:TL_VODS = "$n,$x"; "Videos used: $env:TL_VODS"
+}
+if ($Mode -contains 'liverec') {
+    # A live stream of 2 to 24 hours that is being recorded, and one that is not.
+    $cid = Select-String -Path "$engine\sl\pkgs\streamlink\plugins\twitch.py" -Pattern 'kimne78[a-z0-9]+' | Select-Object -First 1 | ForEach-Object { $_.Matches[0].Value }
+    $r = $null; for ($i = 0; $i -lt 4 -and -not $r.data.streams; $i++) { $r = Invoke-RestMethod 'https://gql.twitch.tv/gql' -Method Post -Headers @{ 'Client-ID' = $cid } -Body '{"query":"{streams(first:30){edges{node{broadcaster{login} archiveVideo{id lengthSeconds createdAt}}}}}"}' -TimeoutSec 15 }; $all = $r.data.streams.edges.node | Where-Object { $_.broadcaster }
+    $env:TL_REC = ($all | Where-Object { $_.archiveVideo.createdAt -and ($h = ([datetime]::UtcNow - ([datetime]$_.archiveVideo.createdAt).ToUniversalTime()).TotalHours) -gt 2 -and $h -lt 24 } | Select-Object -First 1).broadcaster.login
+    $env:TL_NOREC = ($all | Where-Object { -not $_.archiveVideo } | Select-Object -First 1).broadcaster.login; "Recorded: $env:TL_REC, not recorded: $env:TL_NOREC"; if (-not $env:TL_REC -or -not $env:TL_NOREC) { throw 'Found no suitable live streams.' }
 }
 function Get-Left { @(Get-Process mpv, streamlink -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$work\*" }) }
 $bad = 0; foreach ($m in $Mode) { "== $m"

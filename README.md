@@ -14,6 +14,7 @@ To watch Twitch on a second screen while gaming, with good picture quality and m
 - Shows chat with Twitch, 7TV, BTTV and FFZ emotes, also for old VODs
 - Lists your followed channels and the ones you watch most
 - Remembers where you were in each VOD
+- Pauses and rewinds live streams, back to the start when Twitch is recording them, otherwise to when you opened the channel (about 10 minutes at most)
 - Has a `Light` picture setting for when a game needs the graphics card
 
 You log in on Twitch's own site, with a Client ID you register yourself. The login is saved encrypted on your PC.
@@ -36,8 +37,9 @@ Tests: `tests\run.ps1` (needs Python)
 | F5 | Reload the stream |
 | Ctrl+M | Mute |
 | Ctrl+T | Always on top |
-| Space, Left, Right | In a VOD: pause, 10 seconds back or forward |
-| Ctrl+Left, Ctrl+Right | In a VOD: 5 minutes back or forward |
+| Space, Left, Right | Pause, 10 seconds back or forward |
+| Ctrl+Left, Ctrl+Right | 5 minutes back or forward |
+| Home, End | On a live stream: back to its start, or to live |
 | Right-click the chat | Chat font and size |
 | Right-click a channel in the dropdown | That channel's VODs |
 

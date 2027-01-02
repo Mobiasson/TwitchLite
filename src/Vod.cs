@@ -49,6 +49,14 @@ public class Vod
         var (c3, list) = await Ask(new(HttpMethod.Get, url), ct); if ((int)c3 is 403 or 404) return (null, Gone); if ((int)c3 != 200 || !list.Contains("#EXTINF")) throw new HttpRequestException("parts");
         v.Read(list, url); return (v, "");
     }
+    /// The recording Twitch is making of a live stream right now, and when it began. Null if the streamer has none or it can't be played, for example because it is only for subscribers.
+    internal static async Task<(string Id, DateTime Start)?> OfLive(string channel, CancellationToken ct)
+    {
+        var q = new HttpRequestMessage(HttpMethod.Post, "https://gql.twitch.tv/gql") { Content = new StringContent(JsonSerializer.Serialize(new { query = "query($c:String!){user(login:$c){stream{archiveVideo{id createdAt}}}}", variables = new { c = channel } }), Encoding.UTF8, "application/json") }; q.Headers.Add("Client-ID", Public);
+        var (code, text) = await Ask(q, ct); if ((int)code != 200) throw new HttpRequestException("recording"); using var d = JsonDocument.Parse(text); var r = d.RootElement;
+        foreach (var n in new[] { "data", "user", "stream", "archiveVideo" }) { if (!r.TryGetProperty(n, out r)) throw new HttpRequestException("recording"); /* Twitch sometimes answers with nothing at all, which is not a no */ if (r.ValueKind != JsonValueKind.Object) return null; }
+        if (!r.TryGetProperty("createdAt", out var t) || !t.TryGetDateTime(out var at)) return null; var id = Auth.Text(r, "id"); var (v, _) = await Direct(id, ct); v?.Clean(); /* only asked whether it plays */ return v?.Recording == true ? (id, at.ToUniversalTime()) : null;
+    }
     /// The version with the most lines, then the most frames, then the most data. Some streamers also send an upright version for phones, with more lines: used only if there is no other.
     internal static string Sharpest(string master)
     {
@@ -92,27 +100,36 @@ public class Vod
     public void Clean() { foreach (var p in Parts) if (!p.Url.StartsWith("https://")) try { File.Delete(p.Url); } catch { } }
 }
 
-/// Play/pause, time and a bar to jump in a video. Updated once a second, and only while a video is open.
+/// Play/pause, time and a bar to jump in a video, or in the last minutes of a live stream. Updated once a second, and only while in use.
 public class SeekBar : Panel
 {
     readonly Btn play; readonly Label now = new() { ForeColor = Look.Ink, TextAlign = ContentAlignment.MiddleCenter }; readonly Track track = new();
-    public event Action PlayPause; public event Action<double> Jump; int S(int v) => v * DeviceDpi / 96;
+    readonly Btn toLive; bool live; double length;
+    public event Action PlayPause; public event Action<double> Jump, Back; int S(int v) => v * DeviceDpi / 96;
     public SeekBar()
     {
-        BackColor = Look.Bar; play = new Btn("\uE769", "", "Pause or play (Space)", () => PlayPause?.Invoke()); Controls.AddRange(new Control[] { play, now, track }); track.Jump += t => Jump?.Invoke(t);
+        BackColor = Look.Bar; play = new Btn("\uE769", "", "Pause or play (Space)", () => PlayPause?.Invoke()); toLive = new Btn("", "Go live", "Back to live (End)", () => Back?.Invoke(0)) { Visible = false }; Controls.AddRange(new Control[] { play, now, track, toLive }); track.Jump += t => { if (live) Back?.Invoke(length - t); else Jump?.Invoke(t); };
     }
     public Action Moved { set { foreach (Control c in Controls) c.MouseMove += (_, _) => value(); MouseMove += (_, _) => value(); } }
-    public void Set(double pos, double len, bool paused) { track.Set(pos, len); var t = Vod.Clock(pos) + " / " + Vod.Clock(len); if (now.Text != t) now.Text = t; play.Glyph = paused ? "\uE768" : "\uE769"; }
+    /// How far behind live, how much is in memory, and how much is recorded: the whole stream, 0 for nothing, or null while that is not known.
+    public void SetLive(double behind, double back, bool paused, bool isBehind, double? recorded = null)
+    {
+        // Always at least 10 minutes wide. A bar as wide as what is in memory keeps changing scale, and right after opening a channel every click was only a few seconds.
+        Mode(true); bool all = recorded > 0; length = all ? Math.Max(recorded.Value, back) : Math.Max(600, back); track.From = all ? 0 : length - back; track.Note = recorded == 0 ? "No recording of this stream, so nothing from before you opened it" : ""; track.Set(length - behind, length); var t = isBehind ? Short(behind) + " behind" : "Live"; if (now.Text != t) now.Text = t; play.Glyph = paused ? "\uE768" : "\uE769"; if (toLive.Visible != isBehind) { toLive.Visible = isBehind; PerformLayout(); }
+    }
+    void Mode(bool on) { if (live == on) return; live = track.Live = on; if (!on) toLive.Visible = false; PerformLayout(); }
+    static string Short(double s) { var t = TimeSpan.FromSeconds(Math.Max(0, s)); return t.TotalHours >= 1 ? $"{(int)t.TotalHours}:{t.Minutes:00}:{t.Seconds:00}" : $"{(int)t.TotalMinutes}:{t.Seconds:00}"; }
+    public void Set(double pos, double len, bool paused) { Mode(false); track.Set(pos, len); var t = Vod.Clock(pos) + " / " + Vod.Clock(len); if (now.Text != t) now.Text = t; play.Glyph = paused ? "\uE768" : "\uE769"; }
     protected override void OnLayout(LayoutEventArgs e)
     {
-        base.OnLayout(e); if (track == null) return; int w = TextRenderer.MeasureText("000:00:00 / 000:00:00", now.Font).Width; play.Location = new(S(8), (Height - play.Height) / 2);
-        now.SetBounds(play.Right + S(4), 0, w, Height); track.SetBounds(now.Right + S(4), 0, Math.Max(S(40), Width - now.Right - S(16)), Height);
+        base.OnLayout(e); if (track == null) return; int w = TextRenderer.MeasureText(live ? "00:00:00 behind" : "000:00:00 / 000:00:00", now.Font).Width; play.Location = new(S(8), (Height - play.Height) / 2);
+        now.SetBounds(play.Right + S(4), 0, w, Height); track.SetBounds(now.Right + S(4), 0, Math.Max(S(40), Width - now.Right - S(16) - (live ? toLive.Width + S(8) : 0)), Height); toLive.Location = new(Width - toLive.Width - S(8), (Height - toLive.Height) / 2);
     }
     class Track : Control
     {
-        double pos, len; int mouse = -1; bool drag; public event Action<double> Jump; int S(int v) => v * DeviceDpi / 96;
+        public bool Live; string note = ""; public string Note { set { if (note == value) return; note = value; Invalidate(); } } double from; public double From { set { int a = X(from); from = value; if (X(from) != a) Invalidate(); } } double pos, len; int mouse = -1; bool drag; public event Action<double> Jump; int S(int v) => v * DeviceDpi / 96;
         public Track() { SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true); SetStyle(ControlStyles.Selectable, false); Cursor = Cursors.Hand; AccessibleName = "Position in video"; AccessibleRole = AccessibleRole.Slider; }
-        int X(double t) => len <= 0 ? 0 : (int)((Width - 1) * Math.Clamp(t / len, 0, 1)); double T(int x) => len * Math.Clamp((double)x / Math.Max(1, Width - 1), 0, 1);
+        int X(double t) => len <= 0 ? 0 : (int)((Width - 1) * Math.Clamp(t / len, 0, 1)); double T(int x) => Math.Max(Live ? from : 0, len * Math.Clamp((double)x / Math.Max(1, Width - 1), 0, 1));
         public void Set(double p, double l) { int a = X(pos); bool same = l == len; pos = p; len = l; if (!same || X(pos) != a) Invalidate(); }
         protected override void OnMouseDown(MouseEventArgs e) { if (e.Button == MouseButtons.Left && len > 0) { drag = true; mouse = e.X; Invalidate(); } base.OnMouseDown(e); }
         protected override void OnMouseMove(MouseEventArgs e) { if (mouse != e.X) { mouse = e.X; Invalidate(); } base.OnMouseMove(e); }
@@ -120,10 +137,12 @@ public class SeekBar : Panel
         protected override void OnMouseLeave(EventArgs e) { mouse = -1; Invalidate(); base.OnMouseLeave(e); }
         protected override void OnPaint(PaintEventArgs e)
         {
-            var g = e.Graphics; g.Clear(Parent?.BackColor ?? Look.Bar); int h = S(5), y = mouse >= 0 ? Height - S(14) : (Height - h) / 2, x = drag ? Math.Clamp(mouse, 0, Width - 1) : X(pos);
-            using (var b = new SolidBrush(Look.Hover)) g.FillRectangle(b, 0, y, Width, h); using (var b = new SolidBrush(Look.Accent)) g.FillRectangle(b, 0, y, x, h);
-            if (mouse < 0 || len <= 0) return; g.FillRectangle(Brushes.White, Math.Clamp(mouse, 0, Width - 1), y - S(2), Math.Max(1, S(2)), h + S(4));
-            var t = Vod.Clock(T(mouse)); int w = TextRenderer.MeasureText(g, t, Font).Width; TextRenderer.DrawText(g, t, Font, new Point(Math.Clamp(mouse - w / 2, 0, Math.Max(0, Width - w)), S(2)), Look.Ink);
+            var g = e.Graphics; g.Clear(Parent?.BackColor ?? Look.Bar); int h = S(5), y = mouse >= 0 ? Height - S(14) : (Height - h) / 2, x = drag ? Math.Clamp(mouse, 0, Width - 1) : X(pos), a = Live ? X(from) : 0; x = Math.Max(a, x);
+            using (var b = new SolidBrush(Look.Hover)) g.FillRectangle(b, a, y, Width - a, h); using (var b = new SolidBrush(Look.Accent)) g.FillRectangle(b, a, y, x - a, h);
+            // Nothing to go back to there, so it must not look like a bar.
+            if (a > 0 && note != "" && mouse < 0) TextRenderer.DrawText(g, note, Font, new Rectangle(0, 0, a - S(8), Height), Color.Gray, TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            if (mouse < 0 || len <= 0) return; g.FillRectangle(Brushes.White, Math.Clamp(mouse, a, Width - 1), y - S(2), Math.Max(1, S(2)), h + S(4));
+            var t = Live ? "-" + Short(len - T(mouse)) + (mouse < X(from) ? "  (the earliest there is)" : "") : Vod.Clock(T(mouse)); int w = TextRenderer.MeasureText(g, t, Font).Width; TextRenderer.DrawText(g, t, Font, new Point(Math.Clamp(mouse - w / 2, 0, Math.Max(0, Width - w)), S(2)), Look.Ink);
         }
     }
 }

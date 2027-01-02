@@ -14,11 +14,15 @@ public class Player : IDisposable
     class Session { public readonly CancellationTokenSource Cts = new(); public string Channel; public Session Previous; public volatile bool Playing;
         // Only for videos: what is open, which part, where, and whether a jump is still under way.
         public string VodId; public Vod V; public int Part; public double Pos, Len; public double? Want; public volatile bool Paused, Busy, Ended, Restart; public volatile Job Group;
+        // Only for live streams: where live is right now (as a distance from the clock), whether we are behind it, and jumps waiting for fresh numbers.
+        public double Edge; public volatile bool Behind; public long BusyUntil; public readonly System.Collections.Concurrent.ConcurrentQueue<Func<double, double, double>> Jumps = new();
         // Closing the group stops its programs at once; searching for them one by one takes Windows seconds.
         public void End() { Task.Run(() => { Group?.Dispose(); Cts.Cancel(); }); } public void EndNow() { Group?.Dispose(); End(); } }
     readonly IntPtr host; readonly Settings s; readonly object swap = new();
     Session cur; NamedPipeClientStream pipe; readonly SemaphoreSlim gate = new(1, 1); static int serial;
     public bool Muted;
+    /// Memory for rewinding a live stream, in MiB. 640 is about 10 minutes of a sharp stream (8 Mbit/s), more for lighter ones. The tests use less.
+    internal static int Keep = 640;
     public Player(IntPtr host, Settings s) { this.host = host; this.s = s; }
 
     public void Play(string channel) => Play(new Session { Channel = channel });
@@ -70,14 +74,14 @@ public class Player : IDisposable
         var name = $"twitchlite-{Environment.ProcessId}-{Interlocked.Increment(ref serial)}";
         var o = new List<string> { "--no-config", "--wid=" + host, "--input-ipc-server=" + name, "--vo=gpu-next", "--gpu-api=d3d11", "--hwdec=d3d11va",
             "--osc=no", "--osd-level=0", "--load-scripts=no", "--ytdl=no", "--input-default-bindings=no", "--input-vo-keyboard=no", "--input-cursor=no", "--stop-screensaver=yes",
-            "--cache=yes", "--demuxer-max-bytes=64MiB", "--demuxer-max-back-bytes=0", "--video-sync=audio", "--audio-client-name=TwitchLite", "--audio-fallback-to-null=yes",
+            "--priority=abovenormal", /* behind a game, which runs at high, but ahead of other programs; a full processor otherwise costs frames */ "--cache=yes", "--video-sync=audio", "--audio-client-name=TwitchLite", "--audio-fallback-to-null=yes",
             "--volume=" + s.Volume, "--mute=" + (Muted ? "yes" : "no") };
         foreach (var (k, v) in s.Light ? Light : Best) o.Add($"--{k}={v}");
         using var group = new Job(); me.Group = group; Vod vod = null; ct.ThrowIfCancellationRequested();
         if (me.VodId != null)
         {
             (vod, var why) = await Vod.Find(me.VodId, group, ct); if (vod == null) return (false, why);
-            me.V = vod; me.Len = vod.Length; if (me.Pos > vod.Length - 5) me.Pos = 0; me.Part = vod.PartAt(me.Pos); me.Restart = me.Ended = me.Paused = false; me.Busy = true; if (cur == me) VodFound?.Invoke(vod);
+            me.V = vod; me.Len = vod.Length; if (me.Pos > vod.Length - 5) me.Pos = vod.Recording ? Math.Max(0, vod.Length - 10) : 0; me.Part = vod.PartAt(me.Pos); me.Restart = me.Ended = me.Paused = false; me.Busy = true; if (cur == me) VodFound?.Invoke(vod);
         }
         var i = new ProcessStartInfo(Path.Combine(Engine, "sl", "bin", "streamlink.exe")) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
         // All three formats are allowed, so channels with the newer, sharper versions use them.
@@ -85,14 +89,18 @@ public class Player : IDisposable
         if (vod != null)
         {
             // Videos have no ads in them, so mpv reads them directly and can jump anywhere.
-            i.FileName = Path.Combine(Engine, "mpv", "mpv.exe"); o.Remove("--demuxer-max-back-bytes=0"); o.AddRange(new[] { "--demuxer-max-back-bytes=32MiB", "--keep-open=yes", "--hr-seek=no", "--demuxer-lavf-o=live_start_index=0,seg_max_retry=5", "--start=" + Num(me.Pos - vod.Parts[me.Part].From), vod.Parts[me.Part].Url });
+            i.FileName = Path.Combine(Engine, "mpv", "mpv.exe"); o.AddRange(new[] { "--demuxer-max-bytes=64MiB", "--demuxer-max-back-bytes=32MiB", "--keep-open=yes", "--hr-seek=no", "--demuxer-lavf-o=live_start_index=0,seg_max_retry=5", "--start=" + Num(me.Pos - vod.Parts[me.Part].From), vod.Parts[me.Part].Url });
             foreach (var a in o) i.ArgumentList.Add(a);
         }
-        else foreach (var a in new[] { "--no-config", "--twitch-supported-codecs", "av1,h265,h264", "--stream-timeout", "240", "--player", Path.Combine(Engine, "mpv", "mpv.exe"), "--player-args=" + string.Join(" ", o), "twitch.tv/" + ch, "best" }) i.ArgumentList.Add(a);
+        else
+        {
+            // One shared budget: what has been played may use all the room that what is still to come does not need. With 0 for the first, mpv keeps nothing.
+            o.AddRange(new[] { $"--demuxer-max-bytes={Keep}MiB", "--demuxer-max-back-bytes=1MiB" });
+            // player-no-close: when the stream ends while rewound, the rest is still shown.
+            foreach (var a in new[] { "--no-config", "--player-no-close", "--twitch-supported-codecs", "av1,h265,h264", "--stream-timeout", "240", "--player", Path.Combine(Engine, "mpv", "mpv.exe"), "--player-args=" + string.Join(" ", o), "twitch.tv/" + ch, "best" }) i.ArgumentList.Add(a);
+        }
         Process started; lock (starting) { if (closed || ct.IsCancellationRequested) throw new OperationCanceledException(); started = Process.Start(i); group.Add(started); }
         using var p = started;
-        void Yield() { try { p.PriorityClass = ProcessPriorityClass.BelowNormal; } catch { } } // the game goes first; mpv inherits this
-        if (vod == null) Yield(); // a video opens at normal priority, and steps back once it plays
         using var life = CancellationTokenSource.CreateLinkedTokenSource(ct);
         _ = p.WaitForExitAsync(ct).ContinueWith(_ => { try { life.Cancel(); } catch { } }, TaskScheduler.Default);
         string error = ""; long adUntil = 0; bool played = false, playing = false; CancellationTokenSource stall = null;
@@ -101,7 +109,7 @@ public class Player : IDisposable
             if (l == null) return;
             if (l.Contains("error:")) error = l[(l.IndexOf("error:") + 6)..].Trim();
             var m = System.Text.RegularExpressions.Regex.Match(l, @"advertisement break of (\d+) second"); int sec = m.Success ? int.Parse(m.Groups[1].Value) : l.Contains("pre-roll ads") ? 30 : 0;
-            if (sec > 0) { Volatile.Write(ref adUntil, Environment.TickCount64 + Math.Min(sec, 300) * 1000L); Say(me, m.Success ? $"Ad break skipped, the stream is back in about {sec} seconds." : "Skipping the opening ad, the stream starts in a moment."); int until = sec; _ = Task.Delay((until + 10) * 1000).ContinueWith(_ => { if (playing && !ct.IsCancellationRequested) Say(me, null); }); }
+            if (sec > 0) { Volatile.Write(ref adUntil, Environment.TickCount64 + Math.Min(sec, 300) * 1000L); if (!me.Behind) Say(me, m.Success ? $"Ad break skipped, the stream is back in about {sec} seconds." : "Skipping the opening ad, the stream starts in a moment."); int until = sec; _ = Task.Delay((until + 10) * 1000).ContinueWith(_ => { if (playing && !ct.IsCancellationRequested) Say(me, null); }); }
         }
         p.OutputDataReceived += (_, e) => Line(e.Data); p.ErrorDataReceived += (_, e) => Line(e.Data); p.BeginOutputReadLine(); p.BeginErrorReadLine();
         try
@@ -113,7 +121,7 @@ public class Player : IDisposable
                 if (File.Exists(@"\\.\pipe\" + name)) { await np.ConnectAsync(5000, life.Token); break; }
                 if (Environment.TickCount64 > end) throw new TimeoutException(); await Task.Delay(100, life.Token);
             }
-            await Send(np, "observe_property", 1, "video-params"); await Send(np, "observe_property", 3, "core-idle"); await Send(np, "observe_property", 6, "current-ao"); await Send(np, "observe_property", 7, "audio-device-list"); if (vod != null) { await Send(np, "observe_property", 4, "pause"); await Send(np, "observe_property", 5, "eof-reached"); }
+            await Send(np, "observe_property", 1, "video-params"); await Send(np, "observe_property", 3, "core-idle"); await Send(np, "observe_property", 6, "current-ao"); await Send(np, "observe_property", 7, "audio-device-list"); await Send(np, "observe_property", 4, "pause"); if (vod != null) { await Send(np, "observe_property", 5, "eof-reached"); }
             using var rd = new StreamReader(np, new UTF8Encoding(false)); int w = 0, hh = 0;
             // When the headset goes away, mpv sends the sound nowhere ("null") and stays there. Try again once there is something to play on.
             bool silent = false, device = false; int wait = 1000; CancellationTokenSource sound = null;
@@ -129,7 +137,7 @@ public class Player : IDisposable
             // The new stream has a picture and is running: take over from the old one.
             async Task Ready()
             {
-                if (vod != null && !played) Yield(); lock (swap) { if (cur != me || played) return; played = true; me.Playing = true; pipe = np; }
+                lock (swap) { if (cur != me || played) return; played = true; me.Playing = true; pipe = np; }
                 await Command("set_property", "volume", s.Volume); await Command("set_property", "mute", Muted); foreach (var (k, v) in s.Light ? Light : Best) await Command("set", k, v);
                 DropPrevious(me); VideoSize?.Invoke(w, hh); Say(me, null);
                 if (me.Want is { } t) { me.Want = null; await Go(me, np, t); } // jumped while it was still loading
@@ -137,7 +145,7 @@ public class Player : IDisposable
             while (!me.Restart && await rd.ReadLineAsync(life.Token) is { } line)
             {
                 using var d = JsonDocument.Parse(line); var r = d.RootElement;
-                if (vod != null && await VodLine(me, np, r)) continue;
+                if (vod != null ? await VodLine(me, np, r) : await LiveLine(me, np, r)) continue;
                 if (!r.TryGetProperty("name", out var n)) continue; bool has = r.TryGetProperty("data", out var v);
                 if (n.GetString() == "current-ao") { silent = !has || v.ValueKind != JsonValueKind.String || v.GetString() == "null"; Sound(); continue; }
                 if (!has) continue;
@@ -171,6 +179,50 @@ public class Player : IDisposable
     {
         await gate.WaitAsync();
         try { if (np?.IsConnected == true) await np.WriteAsync(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(o) + "\n")); } catch { } finally { gate.Release(); }
+    }
+    // ---- Rewinding live streams ----
+    // mpv keeps the last minutes in memory and jumps inside them. Nothing is fetched again and nothing is written to disk.
+    public event Action<double, double, bool, bool> Live;
+    /// Asked to go further back than the memory reaches, this many seconds before live. Only when there is a recording to take it from.
+    public event Action<double> Before; public bool Recorded;
+    Session OnAir => cur is { Playing: true, VodId: null } c ? c : null;
+    public bool IsLive => OnAir != null;
+    /// Rewound or paused, so not showing what happens right now.
+    public bool Behind => OnAir?.Behind == true;
+    Task Move(Func<double, double, double> to) { if (OnAir is not { } me) return Task.CompletedTask; me.Jumps.Enqueue(to); return Poll(); }
+    /// Goes to this many seconds before live. 0 is live.
+    public Task Back(double behind) => Move((_, live) => live - behind);
+    async Task<bool> LiveLine(Session me, NamedPipeClientStream np, JsonElement r)
+    {
+        if (r.TryGetProperty("request_id", out var id) && id.GetInt32() is 103 or 104)
+        {
+            if (!r.TryGetProperty("data", out var v)) return true;
+            if (id.GetInt32() == 104) { if (v.ValueKind == JsonValueKind.Number && Environment.TickCount64 > me.BusyUntil) me.Pos = v.GetDouble(); }
+            else if (v.ValueKind == JsonValueKind.Object) await Window(me, np, v);
+            return true;
+        }
+        if (r.TryGetProperty("event", out var ev) && ev.GetString() == "playback-restart") { me.BusyUntil = 0; return true; }
+        if (!r.TryGetProperty("name", out var n) || n.GetString() != "pause" || !r.TryGetProperty("data", out var d)) return false;
+        me.Paused = d.ValueKind == JsonValueKind.True; if (me == cur) await Poll(); return true;
+    }
+    /// Handles what mpv says about the part it has in memory, and does the jumps that were waiting for it.
+    async Task Window(Session me, NamedPipeClientStream np, JsonElement v)
+    {
+        double now = Environment.TickCount64 / 1000.0; if (!me.Behind && !me.Paused && Environment.TickCount64 > me.BusyUntil) me.Edge = me.Pos - now;
+        double live = me.Edge + now, start = me.Pos, end = me.Pos; long ahead = v.TryGetProperty("fw-bytes", out var f) ? f.GetInt64() : 0, all = v.TryGetProperty("total-bytes", out var b) ? b.GetInt64() : 0, room = Keep * 1048576L;
+        // No range at all for a few seconds after the window was minimized: mpv starts over then.
+        if (v.TryGetProperty("seekable-ranges", out var g) && g.GetArrayLength() > 0) { var l = g[g.GetArrayLength() - 1]; start = l.GetProperty("start").GetDouble(); end = l.GetProperty("end").GetDouble(); } else if (!Recorded) me.Jumps.Clear();
+        // Rewinding all the way would fill the memory with what is still to come, and the stream would stop loading. Stay a little inside.
+        if (all > 0) start = Math.Max(start, end - .88 * room * (end - start) / all); start = Math.Min(start, live);
+        double to = me.Pos; bool jump = false; while (me.Jumps.TryDequeue(out var m)) { to = Recorded ? Math.Min(m(to, live), live) : Math.Clamp(m(to, live), start, live); jump = true; }
+        if (jump && to < start) { if (to < start - 1 && me == cur) { Before?.Invoke(live - to); return; } to = start; } if (end <= start) jump = false;
+        async Task Seek(double t, string how) { me.Pos = t; me.BusyUntil = Environment.TickCount64 + 1500; await Send(np, "seek", t, how); }
+        if (jump && live - to < 3) { if (me.Behind) { me.Behind = false; await Seek(Math.Min(live, end - .5), "absolute+exact"); if (me.Paused) await Send(np, "set_property", "pause", false); } }
+        else if (jump) { me.Behind = true; await Seek(to, "absolute+exact"); }
+        else if (me.Paused) me.Behind = true;
+        // Paused or rewound so long that the memory is full: let go of the oldest part, so the stream keeps loading.
+        if (!jump && me.Behind && ahead > .94 * room) await Seek(Math.Min(end - .5, me.Pos + Math.Max(4, .08 * (end - me.Pos))), "absolute+exact"); // exact: a rougher jump can land where it started
+        if (me == cur) Live?.Invoke(me.Behind ? Math.Max(0, live - me.Pos) : 0, live - start, me.Paused, me.Behind);
     }
     // ---- Videos ----
     public event Action<Vod> VodFound; public event Action<string> VodGone; public event Action<double, double, bool> Progress;
@@ -209,10 +261,14 @@ public class Player : IDisposable
     Session Open => cur is { Playing: true, V: not null } c ? c : null;
     public (string Id, double Pos, double Len)? Where => cur is { V: not null } c ? (c.VodId, c.Pos, c.Len) : null;
     public Task Jump(double t) { if (Open is { } me) return Go(me, pipe, t); if (cur is { VodId: not null } c) c.Want = t; return Task.CompletedTask; }
-    public Task Skip(double by) => Open is { } me ? Go(me, pipe, me.Pos + by, true) : Task.CompletedTask;
-    public Task PauseVod() => Open is not { } me ? Task.CompletedTask : me.Ended ? Go(me, pipe, 0) : Command("set_property", "pause", !me.Paused);
+    public Task Skip(double by) => OnAir != null ? Move((pos, _) => pos + by) : Open is { } me ? Go(me, pipe, me.Pos + by, true) : Task.CompletedTask;
+    public Task PauseVod() => OnAir is { } on ? Command("set_property", "pause", !on.Paused) : Open is not { } me ? Task.CompletedTask : me.Ended ? Go(me, pipe, 0) : Command("set_property", "pause", !me.Paused);
     /// Asks for the position. mpv would otherwise report it for every frame.
-    public async Task Poll() { if (Open == null || Open.Paused) return; await Raw(pipe, new { command = new object[] { "get_property", "time-pos" }, request_id = 101 }); await Raw(pipe, new { command = new object[] { "get_property", "duration" }, request_id = 102 }); }
+    public async Task Poll()
+    {
+        if (OnAir != null) { var np = pipe; await Raw(np, new { command = new object[] { "get_property", "time-pos" }, request_id = 104 }); await Raw(np, new { command = new object[] { "get_property", "demuxer-cache-state" }, request_id = 103 }); return; }
+        if (Open == null || Open.Paused) return; await Raw(pipe, new { command = new object[] { "get_property", "time-pos" }, request_id = 101 }); await Raw(pipe, new { command = new object[] { "get_property", "duration" }, request_id = 102 });
+    }
     public async void ApplyQuality() { foreach (var (k, v) in s.Light ? Light : Best) await Command("set", k, v); }
     public void Dispose() => Stop();
 }
